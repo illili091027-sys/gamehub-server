@@ -28,6 +28,15 @@
 // - POST /api/admin/search                : (관리자) 아이디 검색 {adminKey, query}
 // - POST /api/admin/coins                 : (관리자) 분필 개수 바꾸기 {adminKey, id, coins}
 // - POST /api/admin/reset                 : (관리자) 비밀번호를 0000으로 초기화 {adminKey, id}
+// - POST /api/admin/stats                 : (관리자) 현황 (사용자 수 · 활동 · 방 · 분필 합계 · 서버 정보 · 7일 가입)
+// - POST /api/admin/rooms                 : (관리자) 열려 있는 방 목록
+// - POST /api/admin/closeroom             : (관리자) 방 닫기 {code}
+// - POST /api/admin/kick                  : (관리자) 그 계정의 모든 기기 로그아웃 {id}
+// - POST /api/admin/ban                   : (관리자) 이용 정지 / 해제 {id, banned}
+// - POST /api/admin/delete                : (관리자) 계정 삭제 {id}
+// - POST /api/admin/log                   : (관리자) 관리자 작업 기록 (최근 100개)
+// - POST /api/admin/backup                : (관리자) 계정 전체 백업 내려받기
+// - POST /api/admin/restore               : (관리자) 백업에서 없는 계정만 다시 만들기 {users}
 // 관리자 비밀번호는 환경변수 ADMIN_KEY 로 정해요. (안 정하면 관리자 기능은 꺼져 있어요)
 // 계정은 accounts.json 파일에 저장돼요(환경변수 ACCOUNTS_FILE로 위치 변경 가능).
 // ※ 방 상태와 달리 이 파일은 서버가 재시작돼도 남아야 하니, '지워지지 않는 디스크'에 두세요.
@@ -164,7 +173,7 @@ function readJsonBody(req, cb) {
 
 // ===================== 계정 (아이디/비밀번호) =====================
 const ACCOUNTS_FILE = process.env.ACCOUNTS_FILE || path.join(__dirname, 'accounts.json');
-const ADMIN_KEY = String(process.env.ADMIN_KEY || '').trim().replace(/^(["'])(.*)\1$/, '$2').trim();   // 앞뒤 공백·따옴표가 같이 들어가도 무시
+const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const RESET_PW = '0000';
 const MAX_USERS = 3000;
 const MAX_BLOB_BYTES = 300 * 1024;      // 한 사람이 저장할 수 있는 데이터 총량
@@ -176,11 +185,11 @@ const BLOB_SKIP = new Set(['gamehub_server_url', 'gamehub_player_id', 'gamehub_l
 
 // users: idLower -> { id, salt, hash, createdAt, updatedAt, blob }
 // sessions: sha256(token) -> { user, at }
-let db = { users: {}, sessions: {}, adminLog: [] };
+let db = { users: {}, sessions: {}, log: [] };
 const STARTED_AT = Date.now();
 try {
   const loaded = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
-  if (loaded && loaded.users) db = { users: loaded.users, sessions: loaded.sessions || {}, adminLog: Array.isArray(loaded.adminLog) ? loaded.adminLog : [] };
+  if (loaded && loaded.users) db = { users: loaded.users, sessions: loaded.sessions || {}, log: loaded.log || [] };
   console.log('계정 ' + Object.keys(db.users).length + '개 불러옴 (' + ACCOUNTS_FILE + ')');
 } catch (e) { /* 처음 켠 경우 */ }
 
@@ -202,18 +211,11 @@ function flushDb() {
 process.on('SIGTERM', () => { flushDb(); process.exit(0); });
 process.on('SIGINT', () => { flushDb(); process.exit(0); });
 
-// 관리자가 한 일을 남겨요 (최근 300개)
-function alog(action, target, detail) {
-  db.adminLog.push({ t: Date.now(), a: action, u: target || '', d: detail || '' });
-  if (db.adminLog.length > 300) db.adminLog.splice(0, db.adminLog.length - 300);
-  saveDbSoon();
-}
-function dropSessions(key) {
-  let n = 0;
-  for (const h of Object.keys(db.sessions)) if (db.sessions[h].user === key) { delete db.sessions[h]; n++; }
-  return n;
-}
-
+/* 관리자 작업 기록 (계정 파일에 같이 저장, 최근 100개) */
+function adminLog(a, u, d) { db.log = db.log || []; db.log.unshift({ t: Date.now(), a: a, u: u || '', d: d || '' }); if (db.log.length > 100) db.log.length = 100; saveDbSoon(); }
+function userCoins(u) { try { return JSON.parse((u.blob || {}).gamehub_wallet_v1).coins; } catch (e) { return null; } }
+function userBytes(u) { try { return Buffer.byteLength(JSON.stringify(u.blob || {})); } catch (e) { return 0; } }
+function sessionCount(key) { let n = 0; for (const h of Object.keys(db.sessions)) if (db.sessions[h].user === key) n++; return n; }
 function hashPw(pw, salt) { return crypto.scryptSync(pw, salt, 64).toString('hex'); }
 function sha(t) { return crypto.createHash('sha256').update(t).digest('hex'); }
 function newSession(userKey) {
@@ -232,7 +234,7 @@ function userFromToken(token) {
   const s = db.sessions[sha(token)];
   if (!s) return null;
   if (Date.now() - s.at > SESSION_MS) { delete db.sessions[sha(token)]; saveDbSoon(); return null; }
-  return db.users[s.user] && !db.users[s.user].banned ? { key: s.user, user: db.users[s.user] } : null;
+  return db.users[s.user] ? { key: s.user, user: db.users[s.user] } : null;
 }
 setInterval(() => {
   const now = Date.now();
@@ -275,7 +277,8 @@ function cleanBlob(b) {
 function handleAccount(req, res, url) {
   const p = url.pathname;
   if (req.method !== 'POST' && !(p === '/api/account/data' && req.method === 'GET')) return false;
-  if (['/api/auth/register', '/api/auth/login', '/api/auth/logout', '/api/account/data', '/api/account/password'].indexOf(p) < 0 && !p.startsWith('/api/admin/')) return false;
+  const ADMIN_PATHS = ['/api/admin/search', '/api/admin/reset', '/api/admin/coins', '/api/admin/stats', '/api/admin/rooms', '/api/admin/closeroom', '/api/admin/kick', '/api/admin/ban', '/api/admin/delete', '/api/admin/log', '/api/admin/backup', '/api/admin/restore'];
+  if (['/api/auth/register', '/api/auth/login', '/api/auth/logout', '/api/account/data', '/api/account/password'].concat(ADMIN_PATHS).indexOf(p) < 0) return false;
 
   const run = (body) => {
     if (p === '/api/auth/register') {
@@ -307,11 +310,11 @@ function handleAccount(req, res, url) {
       }
       if (!ok) { noteFail(fk); return sendJson(res, 401, { error: 'bad_login', message: '아이디나 비밀번호가 맞지 않아요' }); }
       fails.delete(fk);
-      if (u.banned) return sendJson(res, 403, { error: 'banned', message: '이용이 정지된 계정이에요. 관리자에게 물어봐요' });
-      u.lastLoginAt = Date.now();
+      if (u.banned) return sendJson(res, 403, { error: 'banned', message: '이용이 정지된 계정이에요. 관리자에게 문의해 주세요.' });
+      u.lastLoginAt = Date.now(); saveDbSoon();
       return sendJson(res, 200, { token: newSession(id.toLowerCase()), id: u.id, blob: u.blob || {}, adminCoins: u.adminCoins || null });
     }
-    if (p.startsWith('/api/admin/')) {
+    if (ADMIN_PATHS.indexOf(p) >= 0) {
       if (!ADMIN_KEY) return sendJson(res, 503, { error: 'admin_off', message: '서버에 관리자 비밀번호(ADMIN_KEY)가 설정되지 않았어요' });
       const fk = failKey(req, '__admin__');
       const left = lockedLeft(fk);
@@ -324,11 +327,7 @@ function handleAccount(req, res, url) {
         const q = String(body.query || '').trim().toLowerCase();
         const list = Object.keys(db.users).filter((k) => !q || k.includes(q)).slice(0, 1000).map((k) => {
           const u = db.users[k];
-          let coins = null;
-          try { coins = JSON.parse((u.blob || {}).gamehub_wallet_v1).coins; } catch (e) {}
-          let ses = 0; for (const h of Object.keys(db.sessions)) if (db.sessions[h].user === k) ses++;
-          let bytes = 0; try { bytes = Buffer.byteLength(JSON.stringify(u.blob || {})); } catch (e) {}
-          return { id: u.id, createdAt: u.createdAt, updatedAt: u.updatedAt, lastLoginAt: u.lastLoginAt || null, coins: coins, sessions: ses, bytes: bytes, banned: !!u.banned };
+          return { id: u.id, createdAt: u.createdAt, updatedAt: u.updatedAt, lastLoginAt: u.lastLoginAt || null, coins: userCoins(u), banned: !!u.banned, sessions: sessionCount(k), bytes: userBytes(u) };
         });
         return sendJson(res, 200, { users: list, total: Object.keys(db.users).length });
       }
@@ -344,106 +343,74 @@ function handleAccount(req, res, url) {
         cu.adminCoins = { rev: Date.now(), coins: n };   // 사용자 기기가 옛 값을 올려도 이 값이 우선
         saveDbSoon();
         console.log('[관리자] 분필 변경:', cu.id, n);
-        alog('분필 변경', cu.id, n + '개로');
+        adminLog('분필 설정', cu.id, n + '개');
         return sendJson(res, 200, { ok: true, coins: n });
       }
-
       if (p === '/api/admin/stats') {
-        const now = Date.now(), DAY = 86400000;
-        const keys = Object.keys(db.users);
-        let coinsSum = 0, active24 = 0, activeNow = 0, banned = 0, blobBytes = 0;
-        const signups7 = [0, 0, 0, 0, 0, 0, 0];
-        for (const k of keys) {
-          const u = db.users[k];
-          try { coinsSum += Number(JSON.parse((u.blob || {}).gamehub_wallet_v1).coins) || 0; } catch (e) {}
-          if (u.updatedAt && now - u.updatedAt < DAY) active24++;
-          if (u.updatedAt && now - u.updatedAt < 10 * 60 * 1000) activeNow++;
+        const now = Date.now(), keys = Object.keys(db.users);
+        let active10 = 0, active24 = 0, banned = 0, coinsSum = 0, blobBytes = 0;
+        const signups7 = [0, 0, 0, 0, 0, 0, 0], today0 = new Date(); today0.setHours(0, 0, 0, 0);
+        keys.forEach((k) => {
+          const u = db.users[k], last = Math.max(u.updatedAt || 0, u.lastLoginAt || 0);
+          if (now - last < 10 * 60 * 1000) active10++;
+          if (now - last < 24 * 60 * 60 * 1000) active24++;
           if (u.banned) banned++;
-          try { blobBytes += Buffer.byteLength(JSON.stringify(u.blob || {})); } catch (e) {}
-          const age = Math.floor((now - (u.createdAt || 0)) / DAY);
-          if (age >= 0 && age < 7) signups7[age]++;
-        }
-        let rp = 0; for (const r of rooms.values()) rp += r.players.size;
-        let fileBytes = null; try { fileBytes = fs.statSync(ACCOUNTS_FILE).size; } catch (e) {}
-        const mem = process.memoryUsage();
-        return sendJson(res, 200, {
-          users: keys.length, maxUsers: MAX_USERS, active24: active24, activeNow: activeNow, banned: banned,
-          signups7: signups7, coinsSum: coinsSum, sessions: Object.keys(db.sessions).length,
-          rooms: rooms.size, roomPlayers: rp, storeEntries: store.size, blobBytes: blobBytes, fileBytes: fileBytes,
-          uptimeSec: Math.floor(process.uptime()), startedAt: STARTED_AT, rss: mem.rss, heapUsed: mem.heapUsed,
-          node: process.version, platform: process.platform, logCount: db.adminLog.length, now: now
+          const c = userCoins(u); if (typeof c === 'number') coinsSum += c;
+          blobBytes += userBytes(u);
+          const d = Math.floor((today0.getTime() + 86400000 - 1 - (u.createdAt || 0)) / 86400000); if (d >= 0 && d < 7) signups7[d]++;
         });
-      }
-      if (p === '/api/admin/delete') {
-        const dk = String(body.id || '').trim().toLowerCase();
-        const du = db.users[dk];
-        if (!du) return sendJson(res, 404, { error: 'no_user', message: '그런 아이디가 없어요' });
-        delete db.users[dk]; dropSessions(dk);
-        saveDbSoon(); alog('계정 삭제', du.id, '');
-        console.log('[관리자] 계정 삭제:', du.id);
-        return sendJson(res, 200, { ok: true, id: du.id });
-      }
-      if (p === '/api/admin/kick') {
-        const kk = String(body.id || '').trim().toLowerCase();
-        const ku = db.users[kk];
-        if (!ku) return sendJson(res, 404, { error: 'no_user', message: '그런 아이디가 없어요' });
-        const n = dropSessions(kk);
-        saveDbSoon(); alog('강제 로그아웃', ku.id, n + '기기');
-        return sendJson(res, 200, { ok: true, devices: n });
-      }
-      if (p === '/api/admin/ban') {
-        const bk = String(body.id || '').trim().toLowerCase();
-        const bu = db.users[bk];
-        if (!bu) return sendJson(res, 404, { error: 'no_user', message: '그런 아이디가 없어요' });
-        bu.banned = !!body.banned;
-        if (bu.banned) dropSessions(bk);
-        saveDbSoon(); alog(bu.banned ? '이용 정지' : '정지 해제', bu.id, '');
-        return sendJson(res, 200, { ok: true, banned: bu.banned });
+        let roomPlayers = 0; for (const [, r] of rooms) { pruneRoom(r); roomPlayers += r.players.size; }
+        let fileBytes = 0; try { fileBytes = fs.statSync(ACCOUNTS_FILE).size; } catch (e) {}
+        const mem = process.memoryUsage();
+        return sendJson(res, 200, { users: keys.length, maxUsers: MAX_USERS, activeNow: active10, active24: active24, sessions: Object.keys(db.sessions).length, banned: banned,
+          rooms: rooms.size, roomPlayers: roomPlayers, coinsSum: coinsSum, uptimeSec: Math.floor(process.uptime()), startedAt: STARTED_AT, signups7: signups7,
+          rss: mem.rss, heapUsed: mem.heapUsed, fileBytes: fileBytes, blobBytes: blobBytes, storeEntries: store.size, node: process.version, platform: process.platform + ' ' + process.arch });
       }
       if (p === '/api/admin/rooms') {
-        const now = Date.now();
-        const list = Array.from(rooms, ([code, r]) => {
-          const host = r.players.get(r.hostId);
-          return {
-            code: code, hostName: host ? host.name : '', currentGame: r.currentGame || '', updatedAt: r.updatedAt,
-            players: Array.from(r.players, ([pid, pl]) => ({ name: pl.name, away: now - pl.lastSeen > AWAY_MS }))
-          };
-        }).sort((a, b) => b.updatedAt - a.updatedAt);
+        const now = Date.now(), list = [];
+        for (const [code, r] of rooms) {
+          pruneRoom(r);
+          const host = r.hostId && r.players.get(r.hostId);
+          list.push({ code: code, currentGame: r.currentGame, hostName: host ? host.name : null, updatedAt: r.updatedAt, players: Array.from(r.players, ([id, pl]) => ({ id: id, name: pl.name, away: now - pl.lastSeen > AWAY_MS })) });
+        }
+        list.sort((a, b) => b.updatedAt - a.updatedAt);
         return sendJson(res, 200, { rooms: list });
       }
       if (p === '/api/admin/closeroom') {
-        const code = String(body.code || '').trim().toUpperCase();
+        const code = String(body.code || '').toUpperCase();
         if (!rooms.has(code)) return sendJson(res, 404, { error: 'no_room', message: '그런 방이 없어요' });
         rooms.delete(code);
-        for (const k of Array.from(store.keys())) if (k.startsWith(code + '::')) store.delete(k);
-        alog('방 닫기', code, '');
+        for (const k of Array.from(store.keys())) if (k.startsWith(code + '::') || k.startsWith(code + '_T')) store.delete(k);
+        adminLog('방 닫기', '', code);
         return sendJson(res, 200, { ok: true });
       }
-      if (p === '/api/admin/log') {
-        return sendJson(res, 200, { log: db.adminLog.slice(-100).reverse() });
-      }
+      if (p === '/api/admin/log') return sendJson(res, 200, { log: db.log || [] });
       if (p === '/api/admin/backup') {
-        alog('백업 내려받기', '', Object.keys(db.users).length + '명');
-        return sendJson(res, 200, { app: 'gamehub', exportedAt: Date.now(), users: db.users });
+        adminLog('계정 백업', '', Object.keys(db.users).length + '명');
+        return sendJson(res, 200, { version: 1, at: Date.now(), users: db.users });
       }
       if (p === '/api/admin/restore') {
-        const src = body.users;
-        if (!src || typeof src !== 'object' || Array.isArray(src)) return sendJson(res, 400, { error: 'bad_backup', message: '백업 파일이 올바르지 않아요' });
+        const src = body.users && typeof body.users === 'object' ? body.users : null;
+        if (!src) return sendJson(res, 400, { error: 'bad_backup', message: '백업 파일이 올바르지 않아요' });
         let added = 0, skipped = 0;
         for (const k of Object.keys(src)) {
           const u = src[k];
-          const ok = u && typeof u === 'object' && typeof u.id === 'string' && ID_RE.test(u.id) && u.id.toLowerCase() === k &&
-                     typeof u.salt === 'string' && typeof u.hash === 'string' && /^[0-9a-f]+$/.test(u.hash) && u.hash.length === 128;
-          if (!ok || db.users[k] || Object.keys(db.users).length >= MAX_USERS) { skipped++; continue; }
-          db.users[k] = { id: u.id, salt: u.salt, hash: u.hash, createdAt: Number(u.createdAt) || Date.now(), updatedAt: Number(u.updatedAt) || Date.now(),
-                          blob: cleanBlob(u.blob), banned: !!u.banned };
-          if (u.adminCoins && typeof u.adminCoins.coins === 'number') db.users[k].adminCoins = { rev: Number(u.adminCoins.rev) || Date.now(), coins: u.adminCoins.coins };
+          if (!u || typeof u !== 'object' || !u.id || !u.salt || !u.hash || db.users[k] || Object.keys(db.users).length >= MAX_USERS) { skipped++; continue; }
+          db.users[k] = { id: String(u.id), salt: String(u.salt), hash: String(u.hash), createdAt: u.createdAt || Date.now(), updatedAt: u.updatedAt || Date.now(), lastLoginAt: u.lastLoginAt || null, banned: !!u.banned, blob: cleanBlob(u.blob) };
           added++;
         }
-        saveDbSoon(); alog('백업 복원', '', added + '명 추가, ' + skipped + '명 건너뜀');
+        saveDbSoon(); adminLog('백업 복원', '', added + '명 복원 · ' + skipped + '명 건너뜀');
         return sendJson(res, 200, { ok: true, added: added, skipped: skipped });
       }
-      if (p !== '/api/admin/reset') return sendJson(res, 404, { error: 'not_found', message: '없는 관리자 기능이에요' });
+      const tKey = String(body.id || '').trim().toLowerCase(), tUser = db.users[tKey];
+      if (p === '/api/admin/kick' || p === '/api/admin/ban' || p === '/api/admin/delete') {
+        if (!tUser) return sendJson(res, 404, { error: 'no_user', message: '그런 아이디가 없어요' });
+        let devices = 0;
+        const logoutAll = () => { for (const h of Object.keys(db.sessions)) if (db.sessions[h].user === tKey) { delete db.sessions[h]; devices++; } };
+        if (p === '/api/admin/kick') { logoutAll(); saveDbSoon(); adminLog('강제 로그아웃', tUser.id, devices + '기기'); return sendJson(res, 200, { ok: true, devices: devices }); }
+        if (p === '/api/admin/ban') { tUser.banned = !!body.banned; if (tUser.banned) logoutAll(); saveDbSoon(); adminLog(tUser.banned ? '이용 정지' : '정지 해제', tUser.id); return sendJson(res, 200, { ok: true, banned: tUser.banned }); }
+        logoutAll(); delete db.users[tKey]; saveDbSoon(); adminLog('계정 삭제', tUser.id); return sendJson(res, 200, { ok: true });
+      }
       const key = String(body.id || '').trim().toLowerCase();
       const u = db.users[key];
       if (!u) return sendJson(res, 404, { error: 'no_user', message: '그런 아이디가 없어요' });
@@ -453,11 +420,12 @@ function handleAccount(req, res, url) {
       for (const k of Array.from(fails.keys())) if (k.endsWith('|' + key)) fails.delete(k);
       saveDbSoon();
       console.log('[관리자] 비밀번호 초기화:', u.id);
-      alog('비밀번호 초기화', u.id, '');
+      adminLog('비번 0000 초기화', u.id);
       return sendJson(res, 200, { ok: true, id: u.id });
     }
     const who = userFromToken(tokenFrom(req, body));
     if (!who) return sendJson(res, 401, { error: 'unauthorized', message: '로그인이 필요해요' });
+    if (who.user.banned) return sendJson(res, 403, { error: 'banned', message: '이용이 정지된 계정이에요' });
     if (p === '/api/auth/logout') {
       delete db.sessions[sha(tokenFrom(req, body))];
       saveDbSoon();
@@ -510,7 +478,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname === '/api/ping' && req.method === 'GET') {
-    return sendJson(res, 200, { ok: true, time: Date.now(), batch: true, auth: true, admin: !!ADMIN_KEY });
+    return sendJson(res, 200, { ok: true, time: Date.now(), batch: true, auth: true });
   }
 
   // 여러 사람의 상태를 한 번에 읽기 (예: prefix=pio_ → pio_사람1, pio_사람2 ...)
@@ -698,5 +666,4 @@ const server = http.createServer((req, res) => {
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
   console.log('게임판 서버 시작됨: http://localhost:' + PORT);
-  console.log(ADMIN_KEY ? '관리자 기능: 켜짐 (비밀번호 ' + ADMIN_KEY.length + '글자)' : '관리자 기능: 꺼짐 ← ADMIN_KEY 가 설정되지 않았어요');
 });
