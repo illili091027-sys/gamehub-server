@@ -37,6 +37,9 @@
 // - POST /api/admin/log                   : (관리자) 관리자 작업 기록 (최근 100개)
 // - POST /api/admin/backup                : (관리자) 계정 전체 백업 내려받기
 // - POST /api/admin/restore               : (관리자) 백업에서 없는 계정만 다시 만들기 {users}
+// - POST /api/admin/broadcast             : (관리자) 전체 메시지 보내기 {text, minutes, level} / 내리기 {clear:true}
+// - POST /api/admin/notices               : (관리자) 공지 쓰기 {title, text, pin} / 고치기 {id,...} / 지우기 {action:'del', id} / 고정 {action:'pin', id}
+// - GET  /api/notice                      : 지금 떠 있는 전체 메시지 + 공지 목록
 // 관리자 비밀번호는 환경변수 ADMIN_KEY 로 정해요. (안 정하면 관리자 기능은 꺼져 있어요)
 // 계정은 accounts.json 파일에 저장돼요(환경변수 ACCOUNTS_FILE로 위치 변경 가능).
 // ※ 방 상태와 달리 이 파일은 서버가 재시작돼도 남아야 하니, '지워지지 않는 디스크'에 두세요.
@@ -189,7 +192,7 @@ let db = { users: {}, sessions: {}, log: [] };
 const STARTED_AT = Date.now();
 try {
   const loaded = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, 'utf8'));
-  if (loaded && loaded.users) db = { users: loaded.users, sessions: loaded.sessions || {}, log: loaded.log || [] };
+  if (loaded && loaded.users) db = { users: loaded.users, sessions: loaded.sessions || {}, log: loaded.log || [], notice: loaded.notice || null, notices: loaded.notices || [] };
   console.log('계정 ' + Object.keys(db.users).length + '개 불러옴 (' + ACCOUNTS_FILE + ')');
 } catch (e) { /* 처음 켠 경우 */ }
 
@@ -277,7 +280,7 @@ function cleanBlob(b) {
 function handleAccount(req, res, url) {
   const p = url.pathname;
   if (req.method !== 'POST' && !(p === '/api/account/data' && req.method === 'GET')) return false;
-  const ADMIN_PATHS = ['/api/admin/search', '/api/admin/reset', '/api/admin/coins', '/api/admin/stats', '/api/admin/rooms', '/api/admin/closeroom', '/api/admin/kick', '/api/admin/ban', '/api/admin/delete', '/api/admin/log', '/api/admin/backup', '/api/admin/restore'];
+  const ADMIN_PATHS = ['/api/admin/search', '/api/admin/reset', '/api/admin/coins', '/api/admin/stats', '/api/admin/rooms', '/api/admin/closeroom', '/api/admin/kick', '/api/admin/ban', '/api/admin/delete', '/api/admin/log', '/api/admin/backup', '/api/admin/restore', '/api/admin/broadcast', '/api/admin/notices'];
   if (['/api/auth/register', '/api/auth/login', '/api/auth/logout', '/api/account/data', '/api/account/password'].concat(ADMIN_PATHS).indexOf(p) < 0) return false;
 
   const run = (body) => {
@@ -384,6 +387,30 @@ function handleAccount(req, res, url) {
         adminLog('방 닫기', '', code);
         return sendJson(res, 200, { ok: true });
       }
+      if (p === '/api/admin/notices') {
+        db.notices = db.notices || [];
+        if (body.action === 'del') { db.notices = db.notices.filter(n => n.id !== body.id); saveDbSoon(); adminLog('공지 삭제'); return sendJson(res, 200, { ok: true, notices: db.notices }); }
+        if (body.action === 'pin') { db.notices.forEach(n => { if (n.id === body.id) n.pin = !n.pin; }); saveDbSoon(); return sendJson(res, 200, { ok: true, notices: db.notices }); }
+        const title = String(body.title || '').trim().slice(0, 60), text = String(body.text || '').trim().slice(0, 2000);
+        if (!title) return sendJson(res, 400, { error: 'empty', message: '공지 제목을 적어 주세요' });
+        if (body.id) {
+          const n = db.notices.find(x => x.id === body.id);
+          if (n) { n.title = title; n.text = text; n.edited = Date.now(); saveDbSoon(); adminLog('공지 수정', '', title); return sendJson(res, 200, { ok: true, notices: db.notices }); }
+        }
+        db.notices.unshift({ id: 'p' + Date.now().toString(36), title: title, text: text, at: Date.now(), pin: !!body.pin });
+        if (db.notices.length > 50) db.notices.length = 50;
+        saveDbSoon(); adminLog('공지 작성', '', title);
+        return sendJson(res, 200, { ok: true, notices: db.notices });
+      }
+      if (p === '/api/admin/broadcast') {
+        if (body.clear) { db.notice = null; saveDbSoon(); adminLog('전체 메시지 내림'); return sendJson(res, 200, { ok: true, notice: null }); }
+        const text = String(body.text || '').trim().slice(0, 300);
+        if (!text) return sendJson(res, 400, { error: 'empty', message: '메시지를 적어 주세요' });
+        const min = Math.max(0, Math.min(60 * 24 * 30, Number(body.minutes) || 0));
+        db.notice = { id: 'n' + Date.now().toString(36), text: text, level: body.level === 'important' ? 'important' : 'normal', at: Date.now(), until: min ? Date.now() + min * 60000 : 0 };
+        saveDbSoon(); adminLog('전체 메시지', '', text.slice(0, 40));
+        return sendJson(res, 200, { ok: true, notice: db.notice });
+      }
       if (p === '/api/admin/log') return sendJson(res, 200, { log: db.log || [] });
       if (p === '/api/admin/backup') {
         adminLog('계정 백업', '', Object.keys(db.users).length + '명');
@@ -475,6 +502,12 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('게임판 서버가 작동 중이에요. (' + store.size + '개 방 저장됨)');
+  }
+
+  // 관리자 전체 메시지 (누구나 읽기만 가능)
+  if (url.pathname === '/api/notice' && req.method === 'GET') {
+    const n = db.notice && (!db.notice.until || db.notice.until > Date.now()) ? db.notice : null;
+    return sendJson(res, 200, { notice: n, notices: (db.notices || []).slice(0, 50) });
   }
 
   if (url.pathname === '/api/ping' && req.method === 'GET') {
