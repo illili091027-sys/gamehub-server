@@ -90,7 +90,7 @@ setInterval(() => {
 /* 자동 추방은 껐어요: 응답이 없어도 명단에서 빼지 않아요(💤 자리 비움으로만 표시).
    방에서 빠지는 건 ① 직접 나가기/창 닫기 ② 방장이 추방했을 때뿐이에요.
    다만 방장이 오래(HOST_AWAY_MS) 응답이 없으면, 게임이 멈추지 않게 지금 접속 중인 사람에게 방장만 넘겨요. */
-const HOST_AWAY_MS = 60 * 1000;
+const HOST_AWAY_MS = 3 * 60 * 1000;   /* 휴대폰 화면을 잠깐 끄거나 다른 탭에 가 있어도(브라우저가 1분에 한 번만 신호를 보내요) 방장이 안 넘어가게 넉넉히 */
 const GHOST_MS = 30 * 60 * 1000; // 30분 넘게 아무 소식 없는 사람(창을 그냥 꺼버린 경우)만 명단 정리
 function pruneRoom(room) {
   const now = Date.now();
@@ -104,9 +104,14 @@ function pruneRoom(room) {
   const host = room.hostId && room.players.get(room.hostId);
   if (host && now - host.lastSeen > HOST_AWAY_MS) {
     for (const [pid, p] of room.players) {
-      if (now - p.lastSeen <= AWAY_MS) { room.hostId = pid; break; }
+      if (now - p.lastSeen <= AWAY_MS) { room.autoFrom = room.hostId; room.hostId = pid; break; }   /* 원래 방장을 기억해 둬요 */
     }
   }
+}
+/* 자리를 비워서(또는 서버가 다시 켜져서) 방장이 저절로 넘어갔다면, 원래 방장이 돌아오면 다시 돌려줘요 */
+function hostComeback(room, pid, wasHost) {
+  if (room.autoFrom && room.autoFrom === pid && room.players.has(pid)) { room.hostId = pid; room.autoFrom = null; return; }
+  if (wasHost && room.hostAuto && room.hostId !== pid) { room.hostId = pid; room.hostAuto = false; }
 }
 
 function getOrCreateRoom(roomCode) {
@@ -608,10 +613,11 @@ const server = http.createServer((req, res) => {
       } else if (name && !isKicked(r2, playerId)) {
         /* 잠깐 끊겼다 돌아온 사람(또는 서버가 재시작돼서 방이 비었을 때)은 자동으로 다시 넣어줘요 */
         r2.players.set(playerId, { name: name, lastSeen: Date.now() });
-        if (!r2.hostId) r2.hostId = playerId;
+        if (!r2.hostId) { r2.hostId = playerId; r2.hostAuto = true; }   /* 서버가 다시 켜진 뒤 먼저 온 사람: 임시 방장 */
       }
       r2.updatedAt = Date.now();
       pruneRoom(r2);
+      hostComeback(r2, playerId, body.wasHost === true);
       return sendJson(res, 200, roomStateJson(r2, playerId));
     });
   }
@@ -687,7 +693,7 @@ const server = http.createServer((req, res) => {
       pruneRoom(r);
       if (r.hostId !== hostId) return sendJson(res, 403, { error: '방장만 위임할 수 있어요' });
       if (!r.players.has(targetId)) return sendJson(res, 400, { error: '그 사람은 방에 없어요' });
-      r.hostId = targetId;
+      r.hostId = targetId; r.autoFrom = null; r.hostAuto = false;
       r.updatedAt = Date.now();
       return sendJson(res, 200, roomStateJson(r));
     });
